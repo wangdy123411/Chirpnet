@@ -1,0 +1,68 @@
+experiment:
+  name: "H1_UNet_Baseline"
+  output_dir: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Experiments/H1_UNet_Baseline"
+  overwrite_output: false
+
+dataset:
+  dataset_root: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Datasets/H1_Baseline_v1"
+  manifest_path: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Datasets/H1_Baseline_v1/manifests/dataset_manifest.csv"
+  split_file: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Datasets/H1_Baseline_v1/splits/debug_random_split.json"
+  sample_rate: 16000
+  input_channels: 3
+  target_channels: 1
+  window_samples: 64000
+  auto_exclude_special_cases: true
+
+data_loader:
+  batch_size: 4
+  num_workers: 2
+  pin_memory: true
+
+model:
+  name: "H1UNetBaseline"
+  base_channels: 32
+  bottleneck_channels: 256
+  residual_output: true
+
+loss:
+  waveform_l1_weight: 1.0
+  mrstft_weight: 1.0
+  mel_weight: 0.5
+  sisdr_weight: 0.0
+
+train:
+  max_epochs: 120
+  resume_from_checkpoint: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Experiments/H1_UNet_Baseline/checkpoints/last.pt"
+  learning_rate: 0.0002
+  weight_decay: 0.00001
+  optimizer: "adamw"
+  grad_clip_norm: 5.0
+  seed: 2026
+  device: "cuda"
+  early_stopping_patience: 15
+  save_best_only: true
+
+scheduler:
+  name: "ReduceLROnPlateau"
+  monitor: "val_total"
+  factor: 0.5
+  patience: 5
+  min_lr: 0.000001
+
+eval:
+  save_predictions: true
+  max_prediction_wavs: 40
+  eval_splits:
+    - train
+    - val
+    - test
+
+visualization:
+  enabled: true
+  max_examples_per_category: 5
+  max_examples_per_scene: 2
+  max_examples_per_speaker: 2
+  save_waveform: true
+  save_mel_spectrogram: true
+  save_metric_bars: true
+  save_loss_curves: true

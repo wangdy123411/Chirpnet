@@ -1,0 +1,9 @@
+PyYAML>=6.0
+numpy>=1.24
+scipy>=1.10
+matplotlib>=3.7
+torch>=2.0
+torchaudio>=2.0
+
+# Optional: required only for ASR consistency evaluation.
+openai-whisper>=20231117

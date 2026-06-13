@@ -1,0 +1,102 @@
+experiment:
+  name: "H1_RestoreNet_v2_loso"
+  output_dir: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Experiments/H1_RestoreNet_v2_loso"
+  overwrite_output: true
+
+dataset:
+  dataset_root: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Datasets/H1_Baseline_v1"
+  manifest_path: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Datasets/H1_Baseline_v1/manifests/dataset_manifest.csv"
+  split_file: null
+  sample_rate: 16000
+  input_channels: 3
+  target_channels: 1
+  window_samples: 64000
+  auto_exclude_special_cases: true
+
+data_loader:
+  batch_size: 4
+  num_workers: 2
+  pin_memory: true
+
+model:
+  name: "H1RestoreNetV2"
+  input_channels: 3
+  base_channels: 32
+  encoder_channels: [32, 64, 128]
+  bottleneck_channels: 256
+  tcn_dilations: [1, 2, 4, 8, 16, 32]
+  group_norm_groups: 8
+  residual_output: true
+  residual_scale_init: 1.0
+  learnable_residual_scale: false
+  film_ready_locations:
+    - "tcn_bottleneck"
+    - "dec3"
+    - "dec2"
+
+baseline:
+  compare_old_unet: true
+  old_unet_checkpoint: null
+  old_unet_base_channels: 32
+  old_unet_bottleneck_channels: 256
+
+loss:
+  waveform_l1_weight: 1.0
+  mrstft_weight: 1.0
+  mel_weight: 0.5
+  spectral_convergence_weight: 0.1
+  sisdr_weight: 0.0
+  stft_loss:
+    fft_sizes: [512, 1024, 2048]
+    hop_sizes: [128, 256, 512]
+    win_lengths: [512, 1024, 2048]
+
+train:
+  max_epochs: 180
+  learning_rate: 0.0002
+  weight_decay: 0.00001
+  optimizer: "adamw"
+  grad_clip_norm: 5.0
+  seed: 2026
+  device: "cuda"
+  early_stopping_patience: 25
+  save_best_only: true
+  resume_from_checkpoint: null
+
+scheduler:
+  name: "ReduceLROnPlateau"
+  monitor: "val_total"
+  factor: 0.5
+  patience: 8
+  min_lr: 0.000001
+
+eval:
+  save_predictions: true
+  eval_splits:
+    - train
+    - val
+    - test
+
+asr_eval:
+  enabled: false
+  asr_backend: "openai-whisper"
+  asr_model: "local_whisper_or_existing_asr"
+  language: "zh"
+  device: null
+  reference_from_target_mic: true
+  force_retranscribe_reference: false
+  methods:
+    - "H1_mag"
+    - "Hilbert"
+    - "Old_H1_UNet_Baseline"
+    - "H1_RestoreNet_v2"
+
+visualization:
+  enabled: true
+  save_loss_curves: true
+  save_metric_bars: true
+  save_examples: true
+  max_examples_per_category: 5
+
+report:
+  filename: "restorenet_v2_loso_report_zh.md"

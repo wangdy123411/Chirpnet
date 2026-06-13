@@ -1,0 +1,154 @@
+data_root: "D:/Data/RealWorld/6-05 新声音数据集"
+output_root: "D:/Data/RealWorld/6-05 新声音数据集/WAVS"
+
+file_pattern: "**/*.csv"
+exclude_dirs:
+  - "WAVS"
+
+csv:
+  # 重要：数据本体只有两列，第一列 CH1，第二列 CH2；没有单独 time column。
+  ch1_index: 0
+  ch2_index: 1
+  header_contains_time_info: true
+  no_time_column: true
+  max_header_lines_to_inspect: 10
+  max_data_start_probe_lines: 200
+  fallback_sample_rate: null
+  min_duration_sec: 0.001
+
+metadata:
+  parse_filename_tokens: true
+  voice_speaker_patterns:
+    - "m1"
+    - "m2"
+    - "w1"
+    - "w2"
+    - "man1"
+    - "man2"
+    - "woman1"
+    - "woman2"
+  chirp_keywords:
+    - "chirp"
+    - "sweep"
+    - "扫频"
+    - "线性调频"
+  silence_keywords:
+    - "silence"
+    - "silent"
+    - "noise"
+    - "background"
+    - "bg"
+    - "no_voice"
+    - "无语音"
+    - "背景噪"
+    - "静音"
+    - "slience"
+  inferred_voice_rules:
+    - parent_folder: "15cm block 01"
+      filename_regex: "^46\\.0\\s+65\\s+15cms(?P<take_id>\\d+)$"
+      speaker_id: "m1"
+
+scene:
+  scene_id_fields:
+    - "concrete_group"
+    - "carrier_khz_from_name"
+    - "level_db"
+    - "position_raw"
+  infer_missing_level_from_voice_scene: true
+
+report:
+  max_error_examples: 50
+  too_few_voice_threshold: 10
+  most_scenes_have_chirp_ratio: 0.6
+
+processing:
+  process_voice: true
+  process_chirp_signal: false
+  process_silence_signal: false
+  overwrite: false
+
+carrier:
+  use_filename_nominal: true
+  search_margin_hz: 3000
+  fallback_search_low_hz: 30000
+  fallback_search_high_hz: 80000
+  bandpass_width_hz: 12000
+  zoom_width_hz: 10000
+  welch_nperseg: 262144
+  scene_search_overrides:
+    enabled: false
+    rules:
+      "15cm_block_02_41.4kHz_65dB_15cms":
+        search_low_hz: 44000
+        search_high_hz: 47000
+        reason: "The first 38-48 kHz override still selected 41.397 kHz for most cases; tighten to the true strong carrier band around 45-46 kHz."
+  case_carrier_overrides:
+    enabled: true
+    rules:
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_013": &w2_456_case
+        nominal_hz: 45600
+        search_low_hz: 44000
+        search_high_hz: 47000
+        reason: "Special w2 segment whose true H01 carrier is around 45.6 kHz."
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_014": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_015": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_016": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_017": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_018": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_019": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_020": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_021": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_022": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_023": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_024": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_025": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_026": *w2_456_case
+      "15cm_block_02_41.4kHz_65dB_15cms_w2_027": *w2_456_case
+
+audio:
+  analysis_sample_rate: 16000
+  voice_lpf_hz: 8000
+  mic_highpass_hz: 50
+  mic_lowpass_hz: 8000
+  normalize_method: "peak_and_rms_safe"
+  target_rms: 0.1
+  peak_limit: 0.98
+
+visuals:
+  enabled: true
+  max_plot_seconds: 8
+  n_fft: 1024
+  hop_length: 256
+  max_visual_cases: null
+
+metrics:
+  enabled: true
+  compute_corr: true
+  compute_mel_cosine: true
+  compute_lsd: true
+  compute_si_sdr: true
+  max_lag_seconds: 1.0
+
+dataset:
+  sample_rate: 16000
+  window_seconds: 4.0
+  window_samples: 64000
+  hop_seconds: 2.0
+  hop_samples: 32000
+  min_valid_seconds: 3.5
+  input_channels: 3
+  random_seed: 2026
+
+train:
+  split_file: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Datasets/H1_Baseline_v1/splits/debug_random_split.json"
+  batch_size: 4
+  num_workers: 2
+  max_epochs: 50
+  learning_rate: 0.0002
+  weight_decay: 0.00001
+  optimizer: "adamw"
+  grad_clip_norm: 5.0
+  seed: 2026
+  device: "cuda"
+  save_every_epoch: false
+  early_stopping_patience: 8

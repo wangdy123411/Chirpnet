@@ -1,0 +1,83 @@
+experiment:
+  name: "H1_UNet_ChirpConcat_loso"
+  output_dir: null
+  overwrite_output: true
+
+dataset:
+  dataset_root: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Datasets/H1_Baseline_v1"
+  manifest_path: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Datasets/H1_Baseline_v1/manifests/dataset_manifest.csv"
+  split_file: null
+  sample_rate: 16000
+  input_channels: 3
+  target_channels: 1
+  window_samples: 64000
+  auto_exclude_special_cases: true
+
+chirp:
+  enabled: true
+  feature_type: "fingerprint"
+  feature_manifest: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Chirp/Manifests/manifest_chirp_features.csv"
+  feature_root: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Chirp/Features/per_scene"
+  feature_suffix: "_chirp_fingerprint.npy"
+  feature_shape: [2, 256]
+  use_approx_channel: false
+  allow_test_scene_chirp_condition: true
+  calibration_assisted_loso: true
+
+data_loader:
+  batch_size: 4
+  num_workers: 2
+  pin_memory: true
+
+model:
+  name: "H1UNetChirpConcat"
+  audio_input_channels: 3
+  chirp_input_channels: 2
+  chirp_feature_bins: 256
+  chirp_embedding_dim: 64
+  base_channels: 32
+  bottleneck_channels: 256
+  residual_output: true
+  concat_location: "bottleneck"
+
+loss:
+  waveform_l1_weight: 1.0
+  mrstft_weight: 1.0
+  mel_weight: 0.5
+  sisdr_weight: 0.0
+
+train:
+  max_epochs: 180
+  learning_rate: 0.0002
+  weight_decay: 0.00001
+  optimizer: "adamw"
+  grad_clip_norm: 5.0
+  seed: 2026
+  device: "cuda"
+  early_stopping_patience: 25
+  save_best_only: true
+  resume_from_checkpoint: null
+
+scheduler:
+  name: "ReduceLROnPlateau"
+  monitor: "val_total"
+  factor: 0.5
+  patience: 8
+  min_lr: 0.000001
+
+eval:
+  save_predictions: true
+  max_prediction_wavs: 60
+  eval_splits:
+    - train
+    - val
+    - test
+
+visualization:
+  enabled: true
+  save_loss_curves: true
+  save_metric_bars: true
+  save_examples: true
+
+report:
+  filename: "chirp_concat_loso_report_zh.md"
