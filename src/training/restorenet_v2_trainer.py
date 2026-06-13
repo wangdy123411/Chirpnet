@@ -30,6 +30,7 @@ from src.evaluation.baseline_compare import METRIC_FIELDS, aggregate_by_keys, fi
 from src.evaluation.evaluator import hilbert_for_sample, load_voice_manifest_by_case, slice_or_pad
 from src.losses.restoration_loss import RestorationV2Loss
 from src.metrics.audio_metrics import metric_bundle
+from src.models.h1_restorenet_v2 import H1RestoreNetV2
 from src.models.h1_unet import H1UNetBaseline, restore_from_residual
 from src.models.model_utils import build_model, choose_device, count_parameters
 from src.training.checkpoint import load_checkpoint, save_checkpoint
@@ -62,11 +63,14 @@ TRAIN_LOG_FIELDS = [
     "val_spectral_convergence",
     "train_si_sdr_loss",
     "val_si_sdr_loss",
+    "residual_scale_alpha",
     "lr",
     "best_val",
 ]
 
-METHODS = ["H1_mag", "Hilbert", "Old_H1_UNet_Baseline", "H1_RestoreNet_v2"]
+BASE_METHODS = ["H1_mag", "Hilbert", "Old_H1_UNet_Baseline"]
+ORIGINAL_V2_METHOD = "H1_RestoreNet_v2"
+STABLE_METHOD = "H1_RestoreNet_v2_stable"
 
 
 def fmt(value: Any, digits: int = 4) -> str:
@@ -112,6 +116,14 @@ class H1RestoreNetV2Trainer:
             self.cfg.setdefault("train", {})["device"] = device_override
         if seed_override is not None:
             self.cfg.setdefault("train", {})["seed"] = seed_override
+        model_name = str(self.cfg.get("model", {}).get("name", ORIGINAL_V2_METHOD))
+        self.is_stable = model_name == "H1RestoreNetV2Stable"
+        self.current_method = STABLE_METHOD if self.is_stable else ORIGINAL_V2_METHOD
+        self.current_prefix = "stable" if self.is_stable else "v2"
+        self.model_display_name = self.current_method
+        self.methods = [*BASE_METHODS, ORIGINAL_V2_METHOD]
+        if self.current_method not in self.methods:
+            self.methods.append(self.current_method)
         self.save_visuals = save_visuals
         self.run_asr_eval = run_asr_eval
         self.eval_only = eval_only
@@ -144,6 +156,7 @@ class H1RestoreNetV2Trainer:
         )
         self.model = build_model(self.cfg).to(self.device)
         self.old_model = self.build_old_unet().to(self.device)
+        self.original_v2_model = self.build_original_v2_model().to(self.device) if self.is_stable else None
         self.criterion = RestorationV2Loss(self.cfg).to(self.device)
         self.optimizer = torch.optim.AdamW(
             self.model.parameters(),
@@ -157,7 +170,11 @@ class H1RestoreNetV2Trainer:
     def _add_paths(self) -> None:
         root = self.paths["root"]
         self.paths["prediction_methods"] = root / "predictions" / "wav"
-        self.paths["v2_vs_old_unet"] = root / "metrics" / "v2_vs_old_unet.csv"
+        self.paths["v2_vs_old_unet"] = root / "metrics" / ("stable_vs_old_unet.csv" if self.is_stable else "v2_vs_old_unet.csv")
+        self.paths["stable_vs_v2_original"] = root / "metrics" / "stable_vs_v2_original.csv"
+        self.paths["stable_vs_all_methods"] = root / "metrics" / "stable_vs_all_methods.csv"
+        self.paths["loss_components_epoch"] = root / "logs" / "loss_components_epoch.csv"
+        self.paths["residual_scale_log"] = root / "logs" / "residual_scale_log.csv"
         self.paths["asr_reference"] = root / "metrics" / "asr_reference_text_test.csv"
         self.paths["asr_wer_cer"] = root / "metrics" / "asr_wer_cer_test.csv"
         self.paths["asr_summary"] = root / "metrics" / "asr_summary.csv"
@@ -186,6 +203,13 @@ class H1RestoreNetV2Trainer:
     def current_lr(self) -> float:
         return float(self.optimizer.param_groups[0]["lr"])
 
+    def current_residual_scale(self) -> float:
+        if hasattr(self.model, "get_residual_scale"):
+            with torch.no_grad():
+                scale = self.model.get_residual_scale()
+            return float(scale.detach().cpu())
+        return float("nan")
+
     def infer_old_checkpoint(self) -> Path:
         baseline_cfg = self.cfg.get("baseline", {})
         explicit = baseline_cfg.get("old_unet_checkpoint")
@@ -198,6 +222,19 @@ class H1RestoreNetV2Trainer:
         if test_scene == "25cm_block_reverse_43kHz_65dB_25cms":
             return output_root / "Experiments" / "H1_UNet_Baseline_loso_25cm" / "checkpoints" / "best.pt"
         return output_root / "Experiments" / "H1_UNet_Baseline" / "checkpoints" / "best.pt"
+
+    def infer_original_v2_checkpoint(self) -> Path:
+        baseline_cfg = self.cfg.get("baseline", {})
+        explicit = baseline_cfg.get("original_v2_checkpoint")
+        if explicit:
+            return Path(str(explicit))
+        test_scene = str(self.split_payload.get("test_scene_id", ""))
+        output_root = output_root_from_dataset(self.cfg)
+        if test_scene == "20cm_block_43kHz_65dB_20cms":
+            return output_root / "Experiments" / "H1_RestoreNet_v2_loso_20cm" / "checkpoints" / "best.pt"
+        if test_scene == "25cm_block_reverse_43kHz_65dB_25cms":
+            return output_root / "Experiments" / "H1_RestoreNet_v2_loso_25cm" / "checkpoints" / "best.pt"
+        return output_root / "Experiments" / "H1_RestoreNet_v2_loso" / "checkpoints" / "best.pt"
 
     def build_old_unet(self) -> H1UNetBaseline:
         old = H1UNetBaseline(
@@ -212,6 +249,33 @@ class H1RestoreNetV2Trainer:
         else:
             print(f"Old H1 U-Net checkpoint not found: {checkpoint}")
         return old
+
+    def build_original_v2_model(self) -> H1RestoreNetV2:
+        model_cfg = self.cfg.get("model", {})
+        original = H1RestoreNetV2(
+            input_channels=int(model_cfg.get("input_channels", self.cfg["dataset"].get("input_channels", 3))),
+            output_channels=int(model_cfg.get("output_channels", self.cfg["dataset"].get("target_channels", 1))),
+            base_channels=int(model_cfg.get("base_channels", 32)),
+            encoder_channels=list(model_cfg.get("encoder_channels", [32, 64, 128])),
+            bottleneck_channels=int(model_cfg.get("bottleneck_channels", 256)),
+            tcn_dilations=list(model_cfg.get("tcn_dilations", [1, 2, 4, 8, 16, 32])),
+            kernel_size=int(model_cfg.get("kernel_size", 7)),
+            tcn_kernel_size=int(model_cfg.get("tcn_kernel_size", 5)),
+            group_norm_groups=int(model_cfg.get("group_norm_groups", 8)),
+            dropout=float(model_cfg.get("dropout", 0.05)),
+            residual_scale=1.0,
+            learnable_residual_scale=False,
+            conservative_residual=False,
+            residual_scale_mode="fixed",
+            upsample_mode=str(model_cfg.get("upsample_mode", "linear")),
+        )
+        checkpoint = self.infer_original_v2_checkpoint()
+        if checkpoint.exists():
+            load_checkpoint(checkpoint, original, None, self.device)
+            original.eval()
+        else:
+            print(f"Original H1_RestoreNet_v2 checkpoint not found: {checkpoint}")
+        return original
 
     def make_loader(self, split_name: str, shuffle: bool) -> DataLoader:
         return DataLoader(
@@ -311,6 +375,34 @@ class H1RestoreNetV2Trainer:
                 if not exists:
                     writer.writeheader()
                 writer.writerow(row)
+        loss_fields = [
+            "epoch",
+            "train_total",
+            "val_total",
+            "train_l1",
+            "val_l1",
+            "train_mrstft",
+            "val_mrstft",
+            "train_mel",
+            "val_mel",
+            "train_spectral_convergence",
+            "val_spectral_convergence",
+            "train_si_sdr_loss",
+            "val_si_sdr_loss",
+        ]
+        exists = self.paths["loss_components_epoch"].exists()
+        with self.paths["loss_components_epoch"].open("a", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=loss_fields, extrasaction="ignore")
+            if not exists:
+                writer.writeheader()
+            writer.writerow(row)
+        residual_fields = ["epoch", "residual_scale_alpha", "lr", "best_val"]
+        exists = self.paths["residual_scale_log"].exists()
+        with self.paths["residual_scale_log"].open("a", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=residual_fields, extrasaction="ignore")
+            if not exists:
+                writer.writeheader()
+            writer.writerow(row)
 
     def train(self) -> None:
         self.write_split_check()
@@ -326,7 +418,12 @@ class H1RestoreNetV2Trainer:
             improved = stopper.update(val_loss["total"], epoch)
             if self.scheduler is not None:
                 self.scheduler.step(val_loss["total"])
-            extra = {"config": self.cfg, "scheduler_state": self.scheduler.state_dict() if self.scheduler else None}
+            residual_scale_alpha = self.current_residual_scale()
+            extra = {
+                "config": self.cfg,
+                "scheduler_state": self.scheduler.state_dict() if self.scheduler else None,
+                "residual_scale_alpha": residual_scale_alpha,
+            }
             if improved:
                 save_checkpoint(self.paths["best"], self.model, self.optimizer, epoch, stopper.best_epoch, stopper.best, extra)
             save_checkpoint(self.paths["last"], self.model, self.optimizer, epoch, stopper.best_epoch, stopper.best, extra)
@@ -344,6 +441,7 @@ class H1RestoreNetV2Trainer:
                 "val_spectral_convergence": val_loss["spectral_convergence"],
                 "train_si_sdr_loss": train_loss["si_sdr"],
                 "val_si_sdr_loss": val_loss["si_sdr"],
+                "residual_scale_alpha": residual_scale_alpha,
                 "lr": self.current_lr(),
                 "best_val": stopper.best,
             }
@@ -351,7 +449,8 @@ class H1RestoreNetV2Trainer:
             self.append_train_log(row)
             print(
                 f"epoch={epoch} train_total={train_loss['total']:.6f} "
-                f"val_total={val_loss['total']:.6f} lr={self.current_lr():.8f} best={stopper.best:.6f}"
+                f"val_total={val_loss['total']:.6f} alpha={residual_scale_alpha:.4f} "
+                f"lr={self.current_lr():.8f} best={stopper.best:.6f}"
             )
             if stopper.should_stop:
                 print(f"Early stopping at epoch {epoch}; best epoch {stopper.best_epoch}.")
@@ -383,6 +482,15 @@ class H1RestoreNetV2Trainer:
         return restored.squeeze().detach().cpu().numpy().astype(np.float32)
 
     @torch.no_grad()
+    def predict_original_v2(self, x: np.ndarray) -> np.ndarray:
+        if self.original_v2_model is None:
+            return self.predict_v2(x)
+        self.original_v2_model.eval()
+        tensor = torch.from_numpy(x[None].astype(np.float32)).to(self.device)
+        restored = self.original_v2_model(tensor)
+        return restored.squeeze().detach().cpu().numpy().astype(np.float32)
+
+    @torch.no_grad()
     def predict_old(self, x: np.ndarray) -> np.ndarray:
         self.old_model.eval()
         tensor = torch.from_numpy(x[None].astype(np.float32)).to(self.device)
@@ -396,15 +504,18 @@ class H1RestoreNetV2Trainer:
         h1_mag = x[2]
         hilbert = hilbert_for_sample(self.cfg, row, self.voice_rows, len(target_1d))
         old = self.predict_old(x)
-        v2 = self.predict_v2(x)
+        current = self.predict_v2(x)
         length = len(target_1d)
-        return {
+        arrays = {
             "target_mic_ref": slice_or_pad(target_1d, 0, length),
             "H1_mag": slice_or_pad(h1_mag, 0, length),
             "Hilbert": slice_or_pad(hilbert, 0, length),
             "Old_H1_UNet_Baseline": slice_or_pad(old, 0, length),
-            "H1_RestoreNet_v2": slice_or_pad(v2, 0, length),
+            self.current_method: slice_or_pad(current, 0, length),
         }
+        if self.is_stable:
+            arrays[ORIGINAL_V2_METHOD] = slice_or_pad(self.predict_original_v2(x), 0, length)
+        return arrays
 
     def save_prediction_wavs(self, sample_id: str, arrays: dict[str, np.ndarray]) -> dict[str, str]:
         sample_rate = int(self.cfg["dataset"].get("sample_rate", 16000))
@@ -425,7 +536,7 @@ class H1RestoreNetV2Trainer:
             manifest_row = self.manifest_rows[sample_id]
             arrays = self.sample_arrays(manifest_row)
             wav_paths = self.save_prediction_wavs(sample_id, arrays) if save_test_predictions else {}
-            for method in METHODS:
+            for method in self.methods:
                 metrics = metric_bundle(arrays[method], arrays["target_mic_ref"], sample_rate)
                 metric_row = {
                     "sample_id": sample_id,
@@ -450,10 +561,13 @@ class H1RestoreNetV2Trainer:
             if self.selection.sample_ids.get(split)
         }
         summaries = self.write_metric_outputs(split_metric_rows)
-        self.write_v2_vs_old(split_metric_rows.get("test", []))
+        test_rows = split_metric_rows.get("test", [])
+        self.write_v2_vs_old(test_rows)
+        self.write_stable_vs_original(test_rows)
+        self.write_all_methods_sample_metrics(test_rows)
         if self.save_visuals and bool(self.cfg.get("visualization", {}).get("enabled", True)):
             self.make_visuals(split_metric_rows)
-            self.make_example_outputs(split_metric_rows.get("test", []))
+            self.make_example_outputs(test_rows)
 
         if self.run_asr_eval and self.selection.sample_ids.get("test"):
             test_sample_rows = [self.manifest_rows[sid] | {"sample_id": sid} for sid in self.selection.sample_ids["test"]]
@@ -487,37 +601,103 @@ class H1RestoreNetV2Trainer:
         for row in test_rows:
             by_method[row["method"]][row["sample_id"]] = row
         out = []
-        for sample_id in sorted(set(by_method["H1_RestoreNet_v2"]) & set(by_method["Old_H1_UNet_Baseline"])):
-            v2 = by_method["H1_RestoreNet_v2"][sample_id]
-            old = by_method["Old_H1_UNet_Baseline"][sample_id]
+        current_rows = by_method.get(self.current_method, {})
+        old_rows = by_method.get("Old_H1_UNet_Baseline", {})
+        for sample_id in sorted(set(current_rows) & set(old_rows)):
+            current = current_rows[sample_id]
+            old = old_rows[sample_id]
             h1 = by_method.get("H1_mag", {}).get(sample_id, {})
             row = {
                 "sample_id": sample_id,
-                "case_id": v2.get("case_id", ""),
-                "scene_id": v2.get("scene_id", ""),
-                "speaker_id": v2.get("speaker_id", ""),
+                "case_id": current.get("case_id", ""),
+                "scene_id": current.get("scene_id", ""),
+                "speaker_id": current.get("speaker_id", ""),
             }
             for metric in METRIC_FIELDS:
                 row[f"h1_{metric}"] = h1.get(metric, float("nan"))
                 row[f"old_unet_{metric}"] = old.get(metric, float("nan"))
-                row[f"v2_{metric}"] = v2.get(metric, float("nan"))
-                row[f"v2_minus_old_{metric}"] = float(v2.get(metric, float("nan"))) - float(old.get(metric, float("nan")))
+                row[f"{self.current_prefix}_{metric}"] = current.get(metric, float("nan"))
+                row[f"{self.current_prefix}_minus_old_{metric}"] = float(current.get(metric, float("nan"))) - float(old.get(metric, float("nan")))
+                row[f"v2_{metric}"] = current.get(metric, float("nan"))
+                row[f"v2_minus_old_{metric}"] = float(current.get(metric, float("nan"))) - float(old.get(metric, float("nan")))
             out.append(row)
         fields = ["sample_id", "case_id", "scene_id", "speaker_id"]
         for metric in METRIC_FIELDS:
-            fields.extend([f"h1_{metric}", f"old_unet_{metric}", f"v2_{metric}", f"v2_minus_old_{metric}"])
+            fields.extend([f"h1_{metric}", f"old_unet_{metric}", f"{self.current_prefix}_{metric}", f"{self.current_prefix}_minus_old_{metric}"])
         write_csv(self.paths["v2_vs_old_unet"], out, fields)
         return out
+
+    def write_stable_vs_original(self, test_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not self.is_stable:
+            return []
+        by_method: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+        for row in test_rows:
+            by_method[row["method"]][row["sample_id"]] = row
+        stable_rows = by_method.get(STABLE_METHOD, {})
+        original_rows = by_method.get(ORIGINAL_V2_METHOD, {})
+        out = []
+        for sample_id in sorted(set(stable_rows) & set(original_rows)):
+            stable = stable_rows[sample_id]
+            original = original_rows[sample_id]
+            row = {
+                "sample_id": sample_id,
+                "case_id": stable.get("case_id", ""),
+                "scene_id": stable.get("scene_id", ""),
+                "speaker_id": stable.get("speaker_id", ""),
+            }
+            for metric in METRIC_FIELDS:
+                row[f"v2_original_{metric}"] = original.get(metric, float("nan"))
+                row[f"v2_stable_{metric}"] = stable.get(metric, float("nan"))
+                row[f"stable_minus_original_{metric}"] = float(stable.get(metric, float("nan"))) - float(original.get(metric, float("nan")))
+            out.append(row)
+        fields = ["sample_id", "case_id", "scene_id", "speaker_id"]
+        for metric in METRIC_FIELDS:
+            fields.extend([f"v2_original_{metric}", f"v2_stable_{metric}", f"stable_minus_original_{metric}"])
+        write_csv(self.paths["stable_vs_v2_original"], out, fields)
+        return out
+
+    def write_all_methods_sample_metrics(self, test_rows: list[dict[str, Any]]) -> None:
+        if not self.is_stable:
+            return
+        by_sample: dict[str, dict[str, Any]] = {}
+        for row in test_rows:
+            sample_id = row["sample_id"]
+            record = by_sample.setdefault(
+                sample_id,
+                {
+                    "sample_id": sample_id,
+                    "case_id": row.get("case_id", ""),
+                    "scene_id": row.get("scene_id", ""),
+                    "speaker_id": row.get("speaker_id", ""),
+                },
+            )
+            for metric in METRIC_FIELDS:
+                record[f"{row['method']}_{metric}"] = row.get(metric, float("nan"))
+        fields = ["sample_id", "case_id", "scene_id", "speaker_id"]
+        for method in self.methods:
+            for metric in METRIC_FIELDS:
+                fields.append(f"{method}_{metric}")
+        write_csv(self.paths["stable_vs_all_methods"], list(by_sample.values()), fields)
 
     def make_visuals(self, split_metric_rows: dict[str, list[dict[str, Any]]]) -> None:
         summary = self.paths["visual_summary"]
         summary.mkdir(parents=True, exist_ok=True)
         self.plot_loss_curve(summary / "loss_curve.png")
+        self.plot_loss_curve(summary / "loss_curve_total.png")
+        self.plot_loss_components_curve(summary / "loss_components_curve.png")
+        self.plot_residual_scale_curve(summary / "residual_scale_alpha_curve.png")
         self.plot_metric_by_split(split_metric_rows, summary / "metric_by_split.png")
         self.plot_test_scene_metric(split_metric_rows.get("test", []), summary / "test_scene_metric_comparison.png")
         self.plot_v2_vs_old_metrics(split_metric_rows.get("test", []), summary / "v2_vs_old_unet_metrics.png")
+        if self.is_stable:
+            self.plot_v2_vs_old_metrics(split_metric_rows.get("test", []), summary / "stable_vs_old_unet_metrics.png")
+            self.plot_stable_vs_original_metrics(split_metric_rows.get("test", []), summary / "stable_vs_v2_original_metrics.png")
         self.plot_v2_improvement_by_speaker(split_metric_rows.get("test", []), summary / "v2_improvement_by_speaker.png")
+        if self.is_stable:
+            self.plot_v2_improvement_by_speaker(split_metric_rows.get("test", []), summary / "stable_improvement_by_speaker.png")
         self.plot_v2_scatter(split_metric_rows.get("test", []), summary / "v2_minus_old_scatter.png")
+        if self.is_stable:
+            self.plot_v2_scatter(split_metric_rows.get("test", []), summary / "stable_minus_old_scatter.png")
         self.plot_generalization_gap(split_metric_rows, summary / "loso_generalization_gap.png")
 
     def plot_loss_curve(self, path: Path) -> None:
@@ -533,14 +713,46 @@ class H1RestoreNetV2Trainer:
         fig.savefig(path, dpi=150)
         plt.close(fig)
 
+    def plot_loss_components_curve(self, path: Path) -> None:
+        if not self.epoch_rows:
+            return
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), constrained_layout=True)
+        epochs = [r["epoch"] for r in self.epoch_rows]
+        for key in ["l1", "mrstft", "mel", "spectral_convergence", "si_sdr_loss"]:
+            train_key = f"train_{key}"
+            val_key = f"val_{key}"
+            if train_key in self.epoch_rows[0]:
+                axes[0].plot(epochs, [r[train_key] for r in self.epoch_rows], label=train_key)
+            if val_key in self.epoch_rows[0]:
+                axes[1].plot(epochs, [r[val_key] for r in self.epoch_rows], label=val_key)
+        axes[0].set_title("train loss components")
+        axes[1].set_title("val loss components")
+        for ax in axes:
+            ax.set_xlabel("epoch")
+            ax.legend(fontsize=8)
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
+
+    def plot_residual_scale_curve(self, path: Path) -> None:
+        if not self.epoch_rows or "residual_scale_alpha" not in self.epoch_rows[0]:
+            return
+        fig, ax = plt.subplots(figsize=(8, 4.5), constrained_layout=True)
+        ax.plot([r["epoch"] for r in self.epoch_rows], [r["residual_scale_alpha"] for r in self.epoch_rows])
+        ax.set_title("Residual scale alpha")
+        ax.set_xlabel("epoch")
+        ax.set_ylabel("alpha")
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
+
     def plot_metric_by_split(self, split_metric_rows: dict[str, list[dict[str, Any]]], path: Path) -> None:
         splits = [split for split in ("train", "val", "test") if split in split_metric_rows]
         x = np.arange(len(splits))
         width = 0.2
         fig, ax = plt.subplots(figsize=(9, 5), constrained_layout=True)
-        for idx, method in enumerate(METHODS):
+        offset = (len(self.methods) - 1) / 2.0
+        for idx, method in enumerate(self.methods):
             values = [finite_mean([r for r in split_metric_rows[split] if r["method"] == method], "mel_cosine") for split in splits]
-            ax.bar(x + (idx - 1.5) * width, values, width, label=method)
+            ax.bar(x + (idx - offset) * width, values, width, label=method)
         ax.set_xticks(x)
         ax.set_xticklabels(splits)
         ax.set_ylabel("mel_cosine")
@@ -553,8 +765,8 @@ class H1RestoreNetV2Trainer:
         metrics = ["mel_cosine", "corr_envelope", "lsd", "si_sdr"]
         fig, axes = plt.subplots(2, 2, figsize=(11, 8), constrained_layout=True)
         for ax, metric in zip(axes.reshape(-1), metrics):
-            values = [finite_mean([r for r in rows if r["method"] == method], metric) for method in METHODS]
-            ax.bar(METHODS, values)
+            values = [finite_mean([r for r in rows if r["method"] == method], metric) for method in self.methods]
+            ax.bar(self.methods, values)
             ax.set_title(metric)
             ax.tick_params(axis="x", rotation=20)
         fig.savefig(path, dpi=150)
@@ -562,15 +774,32 @@ class H1RestoreNetV2Trainer:
 
     def plot_v2_vs_old_metrics(self, rows: list[dict[str, Any]], path: Path) -> None:
         old = [r for r in rows if r["method"] == "Old_H1_UNet_Baseline"]
-        v2 = [r for r in rows if r["method"] == "H1_RestoreNet_v2"]
+        v2 = [r for r in rows if r["method"] == self.current_method]
         metrics = ["mel_cosine", "corr_envelope", "lsd", "si_sdr", "waveform_l1"]
         fig, ax = plt.subplots(figsize=(9, 5), constrained_layout=True)
         x = np.arange(len(metrics))
         ax.bar(x - 0.18, [finite_mean(old, metric) for metric in metrics], 0.36, label="Old_H1_UNet_Baseline")
-        ax.bar(x + 0.18, [finite_mean(v2, metric) for metric in metrics], 0.36, label="H1_RestoreNet_v2")
+        ax.bar(x + 0.18, [finite_mean(v2, metric) for metric in metrics], 0.36, label=self.current_method)
         ax.set_xticks(x)
         ax.set_xticklabels(metrics, rotation=20)
         ax.set_title("V2 vs old U-Net test metrics")
+        ax.legend()
+        fig.savefig(path, dpi=150)
+        plt.close(fig)
+
+    def plot_stable_vs_original_metrics(self, rows: list[dict[str, Any]], path: Path) -> None:
+        if not self.is_stable:
+            return
+        original = [r for r in rows if r["method"] == ORIGINAL_V2_METHOD]
+        stable = [r for r in rows if r["method"] == STABLE_METHOD]
+        metrics = ["mel_cosine", "corr_envelope", "lsd", "si_sdr", "waveform_l1"]
+        fig, ax = plt.subplots(figsize=(9, 5), constrained_layout=True)
+        x = np.arange(len(metrics))
+        ax.bar(x - 0.18, [finite_mean(original, metric) for metric in metrics], 0.36, label=ORIGINAL_V2_METHOD)
+        ax.bar(x + 0.18, [finite_mean(stable, metric) for metric in metrics], 0.36, label=STABLE_METHOD)
+        ax.set_xticks(x)
+        ax.set_xticklabels(metrics, rotation=20)
+        ax.set_title("Stable vs original V2 test metrics")
         ax.legend()
         fig.savefig(path, dpi=150)
         plt.close(fig)
@@ -582,7 +811,7 @@ class H1RestoreNetV2Trainer:
         values = [finite_mean([row for row in paired if row["speaker_id"] == speaker], "v2_minus_old_mel_cosine") for speaker in speakers]
         ax.bar(speakers, values)
         ax.axhline(0, color="black", linewidth=0.8)
-        ax.set_title("V2 - old U-Net mel by speaker")
+        ax.set_title(f"{self.current_method} - old U-Net mel by speaker")
         fig.savefig(path, dpi=150)
         plt.close(fig)
 
@@ -591,7 +820,7 @@ class H1RestoreNetV2Trainer:
         fig, ax = plt.subplots(figsize=(6, 6), constrained_layout=True)
         ax.scatter([row["old_unet_mel_cosine"] for row in paired], [row["v2_mel_cosine"] for row in paired], s=20)
         ax.set_xlabel("Old U-Net mel_cosine")
-        ax.set_ylabel("V2 mel_cosine")
+        ax.set_ylabel(f"{self.current_method} mel_cosine")
         ax.set_title("Sample mel scatter")
         ax.plot([0, 1], [0, 1], color="black", linewidth=0.8)
         fig.savefig(path, dpi=150)
@@ -599,13 +828,13 @@ class H1RestoreNetV2Trainer:
 
     def plot_generalization_gap(self, split_metric_rows: dict[str, list[dict[str, Any]]], path: Path) -> None:
         splits = [split for split in ("train", "val", "test") if split in split_metric_rows]
-        mel = [finite_mean([r for r in split_metric_rows[split] if r["method"] == "H1_RestoreNet_v2"], "mel_cosine") for split in splits]
-        lsd = [finite_mean([r for r in split_metric_rows[split] if r["method"] == "H1_RestoreNet_v2"], "lsd") for split in splits]
+        mel = [finite_mean([r for r in split_metric_rows[split] if r["method"] == self.current_method], "mel_cosine") for split in splits]
+        lsd = [finite_mean([r for r in split_metric_rows[split] if r["method"] == self.current_method], "lsd") for split in splits]
         fig, axes = plt.subplots(1, 2, figsize=(10, 4.5), constrained_layout=True)
         axes[0].bar(splits, mel)
-        axes[0].set_title("V2 mel by split")
+        axes[0].set_title(f"{self.current_method} mel by split")
         axes[1].bar(splits, lsd)
-        axes[1].set_title("V2 LSD by split")
+        axes[1].set_title(f"{self.current_method} LSD by split")
         fig.savefig(path, dpi=150)
         plt.close(fig)
 
@@ -637,30 +866,28 @@ class H1RestoreNetV2Trainer:
                     **{f"{method}_wav_path": wav_paths.get(method, "") for method in arrays},
                 }
             )
-        fields = ["sample_id", "scene_id", "speaker_id", "comparison_png_path", *[f"{m}_wav_path" for m in ["target_mic_ref", *METHODS]]]
+        fields = ["sample_id", "scene_id", "speaker_id", "comparison_png_path", *[f"{m}_wav_path" for m in ["target_mic_ref", *self.methods]]]
         write_csv(self.paths["visual_examples"] / "selected_examples.csv", out_rows, fields)
 
     def save_example_plot(self, path: Path, arrays: dict[str, np.ndarray], sample_rate: int, title: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fig, axes = plt.subplots(4, 2, figsize=(14, 12), constrained_layout=True)
+        nrows = max(4, len(self.methods) + 1)
+        fig, axes = plt.subplots(nrows, 2, figsize=(14, 3 * nrows), constrained_layout=True)
         add_waveform_panel(
             axes[0, 0],
-            {
-                "target": arrays["target_mic_ref"],
-                "H1_mag": arrays["H1_mag"],
-                "Old U-Net": arrays["Old_H1_UNet_Baseline"],
-                "V2": arrays["H1_RestoreNet_v2"],
-            },
+            {"target": arrays["target_mic_ref"], **{method: arrays[method] for method in self.methods if method in arrays}},
             sample_rate,
         )
-        add_waveform_panel(axes[1, 0], {"v2_error": arrays["H1_RestoreNet_v2"] - arrays["target_mic_ref"]}, sample_rate)
+        add_waveform_panel(axes[1, 0], {f"{self.current_method}_error": arrays[self.current_method] - arrays["target_mic_ref"]}, sample_rate)
         add_waveform_panel(axes[2, 0], {"old_error": arrays["Old_H1_UNet_Baseline"] - arrays["target_mic_ref"]}, sample_rate)
-        axes[3, 0].axis("off")
+        for idx in range(3, nrows):
+            axes[idx, 0].axis("off")
         axes[3, 0].text(0.01, 0.8, title, va="top", fontsize=10)
-        add_mel_panel(axes[0, 1], arrays["target_mic_ref"], sample_rate, "target mic_ref mel")
-        add_mel_panel(axes[1, 1], arrays["H1_mag"], sample_rate, "H1_mag mel")
-        add_mel_panel(axes[2, 1], arrays["Old_H1_UNet_Baseline"], sample_rate, "Old U-Net mel")
-        add_mel_panel(axes[3, 1], arrays["H1_RestoreNet_v2"], sample_rate, "H1_RestoreNet_v2 mel")
+        mel_items = [("target mic_ref", arrays["target_mic_ref"]), *[(method, arrays[method]) for method in self.methods if method in arrays]]
+        for idx, (name, audio) in enumerate(mel_items[:nrows]):
+            add_mel_panel(axes[idx, 1], audio, sample_rate, f"{name} mel")
+        for idx in range(len(mel_items), nrows):
+            axes[idx, 1].axis("off")
         fig.savefig(path, dpi=150)
         plt.close(fig)
 
@@ -678,6 +905,9 @@ class H1RestoreNetV2Trainer:
         )
 
     def write_report(self, split_metric_rows: dict[str, list[dict[str, Any]]], summaries: dict[str, list[dict[str, Any]]]) -> None:
+        if self.is_stable:
+            self.write_stable_report(split_metric_rows, summaries)
+            return
         checkpoint = torch.load(self.paths["best"], map_location="cpu") if self.paths["best"].exists() else {}
         best_epoch = checkpoint.get("best_epoch", checkpoint.get("epoch", "NaN"))
         best_val = checkpoint.get("best_val", float("nan"))
@@ -759,6 +989,248 @@ ASR 详细报告：`{self.paths["asr_report"]}`
 {conclusion}
 """
         write_text(self.paths["report"], report)
+
+    def write_stable_report(self, split_metric_rows: dict[str, list[dict[str, Any]]], summaries: dict[str, list[dict[str, Any]]]) -> None:
+        checkpoint = torch.load(self.paths["best"], map_location="cpu") if self.paths["best"].exists() else {}
+        best_epoch = checkpoint.get("best_epoch", checkpoint.get("epoch", "NaN"))
+        best_val = checkpoint.get("best_val", float("nan"))
+        best_alpha = checkpoint.get("residual_scale_alpha", float("nan"))
+        final_alpha = self.epoch_rows[-1].get("residual_scale_alpha", float("nan")) if self.epoch_rows else self.current_residual_scale()
+        usage = split_usage_summary(self.manifest_rows, self.selection)
+        test_scene = self.split_payload.get("test_scene_id", "unknown")
+        test_rows = split_metric_rows.get("test", [])
+        stable_vs_old = self.write_v2_vs_old(test_rows)
+        stable_vs_original = self.write_stable_vs_original(test_rows)
+        by_method = {row["method"]: row for row in summaries.get("comparison", [])}
+        h1 = by_method.get("H1_mag", {})
+        old = by_method.get("Old_H1_UNet_Baseline", {})
+        original = by_method.get(ORIGINAL_V2_METHOD, {})
+        stable = by_method.get(STABLE_METHOD, {})
+        best_loss_row = self.best_loss_row(best_epoch)
+
+        report = f"""# H1_RestoreNet_v2_stable no-chirp LOSO 实验报告
+
+## 1. 实验概况
+
+| 项目 | 内容 |
+| --- | --- |
+| 报告时间 | {now_text()} |
+| 实验名 | {self.cfg["experiment"]["name"]} |
+| 模型名 | H1_RestoreNet_v2_stable |
+| split 文件 | {self.cfg["dataset"]["split_file"]} |
+| test scene | {test_scene} |
+| train scenes | {", ".join(self.split_payload.get("train_scene_ids", []))} |
+| val scene | {self.split_payload.get("val_scene_id", "")} |
+| train / val / test 数量 | {usage["train_samples"]} / {usage["val_samples"]} / {usage["test_samples"]} |
+| 使用 chirp | false |
+| 使用 FiLM | false |
+| 从头训练 | true |
+| best epoch | {best_epoch} |
+| best val loss | {fmt(best_val, 6)} |
+| best checkpoint | {self.paths["best"]} |
+| 模型参数量 | {count_parameters(self.model)} |
+| best alpha | {fmt(best_alpha, 6)} |
+| final alpha | {fmt(final_alpha, 6)} |
+| old U-Net checkpoint | {self.infer_old_checkpoint()} |
+| original V2 checkpoint | {self.infer_original_v2_checkpoint()} |
+
+## 2. Stable 修改说明
+
+本实验保持 H1_RestoreNet_v2 主体结构不变，只修改 loss 和 residual 输出方式。loss 将 mel 权重从 0.5 降到 0.3，提高 MR-STFT 和 spectral convergence 约束，并加入小权重 SI-SDR loss。输出端使用 learnable conservative residual scale：
+
+```text
+restored = H1_mag + alpha * residual
+```
+
+其中 alpha 使用 sigmoid 约束，初始值为 `{self.cfg.get("model", {}).get("residual_scale_init", 0.3)}`，训练过程中写入 `logs/residual_scale_log.csv`。
+
+## 3. Train / Val / Test 指标
+
+{self.metric_table(summaries.get("by_split", []), ["split", "method"])}
+
+## 4. Test Scene 核心结果
+
+{self.test_core_table(summaries.get("comparison", []), [])}
+
+## 5. Stable 相对旧 U-Net
+
+{self.metric_delta_table(old, stable, "Old_H1_UNet_Baseline", STABLE_METHOD)}
+
+## 6. Stable 相对原始 V2
+
+{self.metric_delta_table(original, stable, ORIGINAL_V2_METHOD, STABLE_METHOD)}
+
+## 7. Loss 分项与 Alpha
+
+{self.loss_component_table(best_loss_row, best_alpha)}
+
+## 8. 样本级分析
+
+{self.stable_sample_analysis_tables(stable_vs_old, stable_vs_original)}
+
+## 9. 结论判断
+
+{self.stable_conclusion_text(h1, old, original, stable, best_alpha, final_alpha)}
+"""
+        write_text(self.paths["report"], report)
+
+    def best_loss_row(self, best_epoch: Any) -> dict[str, Any]:
+        try:
+            best_epoch_int = int(best_epoch)
+        except Exception:
+            return {}
+        for row in self.epoch_rows:
+            if int(row.get("epoch", -1)) == best_epoch_int:
+                return row
+        return {}
+
+    def metric_delta_table(self, left: dict[str, Any], right: dict[str, Any], left_label: str, right_label: str) -> str:
+        rows = []
+        for metric, higher_better in [
+            ("mel_cosine", True),
+            ("corr_envelope", True),
+            ("lsd", False),
+            ("si_sdr", True),
+            ("waveform_l1", False),
+        ]:
+            delta = float(right.get(metric, float("nan"))) - float(left.get(metric, float("nan")))
+            improved = delta > 0 if higher_better else delta < 0
+            rows.append([metric, fmt(left.get(metric)), fmt(right.get(metric)), fmt(delta), "improved" if improved else "not_improved"])
+        return markdown_table(["metric", left_label, right_label, "delta", "conclusion"], rows)
+
+    def loss_component_table(self, row: dict[str, Any], best_alpha: Any) -> str:
+        return markdown_table(
+            [
+                "best_epoch",
+                "best_val_total_loss",
+                "waveform_l1_loss",
+                "mrstft_loss",
+                "mel_loss",
+                "spectral_convergence_loss",
+                "sisdr_loss",
+                "alpha",
+            ],
+            [
+                [
+                    row.get("epoch", "NaN"),
+                    fmt(row.get("val_total"), 6),
+                    fmt(row.get("val_l1"), 6),
+                    fmt(row.get("val_mrstft"), 6),
+                    fmt(row.get("val_mel"), 6),
+                    fmt(row.get("val_spectral_convergence"), 6),
+                    fmt(row.get("val_si_sdr_loss"), 6),
+                    fmt(best_alpha, 6),
+                ]
+            ],
+        )
+
+    def stable_sample_analysis_tables(
+        self,
+        stable_vs_old: list[dict[str, Any]],
+        stable_vs_original: list[dict[str, Any]],
+    ) -> str:
+        original_lookup = {row["sample_id"]: row for row in stable_vs_original}
+        stable_vs_old_enriched = [{**original_lookup.get(row["sample_id"], {}), **row} for row in stable_vs_old]
+        sections = [
+            ("stable best improvement over original V2 top 10", sorted(stable_vs_original, key=lambda r: float(r["stable_minus_original_mel_cosine"]), reverse=True)[:10]),
+            ("stable worst degradation over original V2 top 10", sorted(stable_vs_original, key=lambda r: float(r["stable_minus_original_mel_cosine"]))[:10]),
+            ("stable best improvement over old U-Net top 10", sorted(stable_vs_old_enriched, key=lambda r: float(r["stable_minus_old_mel_cosine"]), reverse=True)[:10]),
+            ("stable worst degradation over old U-Net top 10", sorted(stable_vs_old_enriched, key=lambda r: float(r["stable_minus_old_mel_cosine"]))[:10]),
+        ]
+        return "\n\n".join(f"### {title}\n\n{self.stable_sample_table(rows)}" for title, rows in sections)
+
+    def stable_sample_table(self, rows: list[dict[str, Any]]) -> str:
+        return markdown_table(
+            [
+                "sample_id",
+                "scene_id",
+                "speaker_id",
+                "old_unet_mel",
+                "v2_original_mel",
+                "v2_stable_mel",
+                "stable_minus_original_mel",
+                "old_unet_lsd",
+                "v2_original_lsd",
+                "v2_stable_lsd",
+                "stable_minus_original_lsd",
+                "old_unet_si_sdr",
+                "v2_original_si_sdr",
+                "v2_stable_si_sdr",
+                "stable_minus_original_si_sdr",
+            ],
+            [
+                [
+                    row.get("sample_id", ""),
+                    row.get("scene_id", ""),
+                    row.get("speaker_id", ""),
+                    fmt(row.get("old_unet_mel_cosine")),
+                    fmt(row.get("v2_original_mel_cosine")),
+                    fmt(row.get("v2_stable_mel_cosine", row.get("stable_mel_cosine"))),
+                    fmt(row.get("stable_minus_original_mel_cosine")),
+                    fmt(row.get("old_unet_lsd")),
+                    fmt(row.get("v2_original_lsd")),
+                    fmt(row.get("v2_stable_lsd", row.get("stable_lsd"))),
+                    fmt(row.get("stable_minus_original_lsd")),
+                    fmt(row.get("old_unet_si_sdr")),
+                    fmt(row.get("v2_original_si_sdr")),
+                    fmt(row.get("v2_stable_si_sdr", row.get("stable_si_sdr"))),
+                    fmt(row.get("stable_minus_original_si_sdr")),
+                ]
+                for row in rows
+            ],
+        )
+
+    def stable_conclusion_text(
+        self,
+        h1: dict[str, Any],
+        old: dict[str, Any],
+        original: dict[str, Any],
+        stable: dict[str, Any],
+        best_alpha: Any,
+        final_alpha: Any,
+    ) -> str:
+        stable_beats_h1 = self.metric_better(stable, h1) >= 3
+        stable_beats_old = self.metric_better(stable, old) >= 3
+        stable_beats_original = self.metric_better(stable, original) >= 3
+        lsd_improved = float(stable.get("lsd", float("nan"))) < float(original.get("lsd", float("nan")))
+        sisdr_improved = float(stable.get("si_sdr", float("nan"))) > float(original.get("si_sdr", float("nan")))
+        final_alpha_float = self.safe_float(final_alpha)
+        alpha_safe = final_alpha_float < 0.95 if math.isfinite(final_alpha_float) else False
+        return "\n".join(
+            [
+                f"1. H1_RestoreNet_v2_stable 是否优于 H1_mag：{'是' if stable_beats_h1 else '否'}。",
+                f"2. H1_RestoreNet_v2_stable 是否优于旧 H1 U-Net：{'是' if stable_beats_old else '否'}。",
+                f"3. H1_RestoreNet_v2_stable 是否优于原始 H1_RestoreNet_v2：{'是' if stable_beats_original else '否'}。",
+                f"4. 25cm reverse 场景是否被稳定下来：需要看本 fold 是否在 LSD / SI-SDR / waveform_l1 上不再退化；当前按核心指标判断为 {'较稳定' if stable_beats_old else '仍需观察'}。",
+                f"5. loss 调整是否改善 LSD / SI-SDR：LSD {'改善' if lsd_improved else '未改善'}，SI-SDR {'改善' if sisdr_improved else '未改善'}。",
+                f"6. conservative residual 是否降低过度修正：final alpha = {fmt(final_alpha, 6)}，{'没有贴近 1.0，表现正常' if alpha_safe else 'alpha 偏高，需要关注'}。",
+                f"7. 是否建议继续完整 8 折 LOSO：{'建议' if stable_beats_old and alpha_safe else '暂不建议，先检查本 fold worst cases'}。",
+                f"8. 是否建议在 stable 主干上加入 Chirp Late-FiLM：{'建议作为下一步' if stable_beats_old and alpha_safe else '建议先稳定 no-chirp 主干'}。",
+                f"9. best alpha = {fmt(best_alpha, 6)}，final alpha = {fmt(final_alpha, 6)}。",
+            ]
+        )
+
+    def metric_better(self, right: dict[str, Any], left: dict[str, Any]) -> int:
+        count = 0
+        for metric, higher_better in [
+            ("mel_cosine", True),
+            ("corr_envelope", True),
+            ("lsd", False),
+            ("si_sdr", True),
+            ("waveform_l1", False),
+        ]:
+            delta = float(right.get(metric, float("nan"))) - float(left.get(metric, float("nan")))
+            if math.isfinite(delta) and ((delta > 0) if higher_better else (delta < 0)):
+                count += 1
+        return count
+
+    @staticmethod
+    def safe_float(value: Any) -> float:
+        try:
+            number = float(value)
+        except Exception:
+            return float("nan")
+        return number if math.isfinite(number) else float("nan")
 
     def read_optional_csv(self, path: Path) -> list[dict[str, str]]:
         if not path.exists():

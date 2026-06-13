@@ -133,6 +133,10 @@ restored = H1_mag + residual
 
 模型保留 `tcn_bottleneck`、`dec3`、`dec2` 等 FiLM-ready 注入点，方便后续升级成 Late-FiLM 或 chirp 条件版本。
 
+### H1_RestoreNet_v2_stable
+
+Stable 版本保持 V2 主体结构不变，只调整 loss 和 residual 输出：降低 mel loss 权重，提高 MR-STFT / spectral convergence 约束，加入小权重 SI-SDR loss，并使用 `restored = H1_mag + alpha * residual` 的 learnable conservative residual scale。对应配置为 `config/h1_restorenet_v2_stable_loso.yaml`。
+
 ## 6. 环境安装
 
 ```bash

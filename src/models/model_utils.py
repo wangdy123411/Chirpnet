@@ -7,7 +7,7 @@ from .h1_unet import H1UNetBaseline
 from .h1_unet_chirp_concat import H1UNetChirpConcat
 from .h1_unet_chirp_film import H1UNetChirpFiLM
 from .h1_unet_oracle_scene_film import H1UNetOracleSceneFiLM
-from .h1_restorenet_v2 import H1RestoreNetV2
+from .h1_restorenet_v2 import H1RestoreNetV2, H1RestoreNetV2Stable
 
 
 def build_model(cfg: dict) -> nn.Module:
@@ -46,8 +46,10 @@ def build_model(cfg: dict) -> nn.Module:
             bottleneck_channels=int(model_cfg.get("bottleneck_channels", 256)),
             film=dict(model_cfg.get("film", {})),
         )
-    if name == "H1RestoreNetV2":
-        return H1RestoreNetV2(
+    if name in {"H1RestoreNetV2", "H1RestoreNetV2Stable"}:
+        model_cls = H1RestoreNetV2Stable if name == "H1RestoreNetV2Stable" else H1RestoreNetV2
+        is_stable = name == "H1RestoreNetV2Stable"
+        return model_cls(
             input_channels=int(model_cfg.get("input_channels", cfg["dataset"].get("input_channels", 3))),
             output_channels=int(model_cfg.get("output_channels", cfg["dataset"].get("target_channels", 1))),
             base_channels=int(model_cfg.get("base_channels", 32)),
@@ -58,8 +60,10 @@ def build_model(cfg: dict) -> nn.Module:
             tcn_kernel_size=int(model_cfg.get("tcn_kernel_size", 5)),
             group_norm_groups=int(model_cfg.get("group_norm_groups", 8)),
             dropout=float(model_cfg.get("dropout", 0.05)),
-            residual_scale=float(model_cfg.get("residual_scale", 1.0)),
+            residual_scale=float(model_cfg.get("residual_scale_init", model_cfg.get("residual_scale", 0.3 if is_stable else 1.0))),
             learnable_residual_scale=bool(model_cfg.get("learnable_residual_scale", False)),
+            conservative_residual=bool(model_cfg.get("conservative_residual", is_stable)),
+            residual_scale_mode=str(model_cfg.get("residual_scale_mode", "learnable_sigmoid" if is_stable else "fixed")),
             upsample_mode=str(model_cfg.get("upsample_mode", "linear")),
         )
     raise ValueError(f"Unsupported model: {name}")

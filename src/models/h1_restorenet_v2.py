@@ -72,6 +72,20 @@ class UpBlock1D(nn.Module):
         return self.conv(x)
 
 
+class LearnableResidualScale(nn.Module):
+    """Sigmoid-bounded residual scale used by the stable V2 variant."""
+
+    def __init__(self, init_alpha: float = 0.3) -> None:
+        super().__init__()
+        init_alpha = float(init_alpha)
+        init_alpha = max(min(init_alpha, 0.99), 0.01)
+        raw = torch.logit(torch.tensor(init_alpha, dtype=torch.float32))
+        self.raw_alpha = nn.Parameter(raw.clone().detach())
+
+    def forward(self) -> torch.Tensor:
+        return torch.sigmoid(self.raw_alpha)
+
+
 class H1RestoreNetV2(nn.Module):
     """No-chirp Residual U-Net + dilated TCN backbone.
 
@@ -93,6 +107,8 @@ class H1RestoreNetV2(nn.Module):
         dropout: float = 0.05,
         residual_scale: float = 1.0,
         learnable_residual_scale: bool = False,
+        conservative_residual: bool = False,
+        residual_scale_mode: str = "fixed",
         upsample_mode: str = "linear",
     ) -> None:
         super().__init__()
@@ -131,7 +147,11 @@ class H1RestoreNetV2(nn.Module):
         self.up1 = UpBlock1D(c2, c1, mode=upsample_mode)
         self.dec1 = ResConvBlock1D(c1 + c1, c1, kernel_size=kernel_size, groups=group_norm_groups, dropout=dropout)
         self.output_head = nn.Conv1d(c1, output_channels, kernel_size=1)
-        if learnable_residual_scale:
+        self.conservative_residual = bool(conservative_residual)
+        self.residual_scale_mode = str(residual_scale_mode)
+        if self.conservative_residual and self.residual_scale_mode == "learnable_sigmoid":
+            self.residual_scale = LearnableResidualScale(residual_scale)
+        elif learnable_residual_scale:
             self.residual_scale = nn.Parameter(torch.tensor(float(residual_scale)))
         else:
             self.register_buffer("residual_scale", torch.tensor(float(residual_scale)), persistent=True)
@@ -148,6 +168,14 @@ class H1RestoreNetV2(nn.Module):
         left = diff // 2
         right = diff - left
         return F.pad(x, (left, right))
+
+    def get_residual_scale(self) -> torch.Tensor:
+        scale = self.residual_scale
+        if isinstance(scale, LearnableResidualScale):
+            return scale()
+        if isinstance(scale, torch.Tensor):
+            return scale
+        return torch.as_tensor(scale, device=next(self.parameters()).device)
 
     def forward(self, x: torch.Tensor, return_debug: bool = False) -> torch.Tensor | tuple[torch.Tensor, dict[str, Any]]:
         debug: dict[str, Any] = {"input": tuple(x.shape)}
@@ -166,7 +194,8 @@ class H1RestoreNetV2(nn.Module):
         u1 = self.match_length(self.up1(d2), e1)
         d1 = self.dec1(torch.cat([u1, e1], dim=1))
         residual = self.match_length(self.output_head(d1), h1_mag)
-        restored = h1_mag + self.residual_scale * residual
+        residual_scale = self.get_residual_scale()
+        restored = h1_mag + residual_scale * residual
 
         if return_debug:
             debug.update(
@@ -182,8 +211,20 @@ class H1RestoreNetV2(nn.Module):
                     "dec1": tuple(d1.shape),
                     "residual": tuple(residual.shape),
                     "restored": tuple(restored.shape),
+                    "residual_scale_alpha": float(residual_scale.detach().cpu()),
+                    "conservative_residual": self.conservative_residual,
+                    "residual_scale_mode": self.residual_scale_mode,
                     "reserved_late_film_locations": ["tcn_bottleneck", "dec3", "dec2"],
                 }
             )
             return restored, debug
         return restored
+
+
+class H1RestoreNetV2Stable(H1RestoreNetV2):
+    """Stable no-chirp V2: same backbone with conservative learnable residual."""
+
+    def __init__(self, *args: Any, residual_scale: float = 0.3, **kwargs: Any) -> None:
+        kwargs.setdefault("conservative_residual", True)
+        kwargs.setdefault("residual_scale_mode", "learnable_sigmoid")
+        super().__init__(*args, residual_scale=residual_scale, **kwargs)

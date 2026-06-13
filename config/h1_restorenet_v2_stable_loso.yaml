@@ -1,0 +1,115 @@
+experiment:
+  name: "H1_RestoreNet_v2_stable_loso"
+  output_dir: null
+  overwrite_output: true
+
+dataset:
+  dataset_root: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Datasets/H1_Baseline_v1"
+  manifest_path: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Datasets/H1_Baseline_v1/manifests/dataset_manifest.csv"
+  split_file: null
+  sample_rate: 16000
+  input_channels: 3
+  target_channels: 1
+  window_samples: 64000
+  auto_exclude_special_cases: true
+
+model:
+  name: "H1RestoreNetV2Stable"
+  base_model: "H1RestoreNetV2"
+  input_channels: 3
+  output_channels: 1
+  base_channels: 32
+  encoder_channels: [32, 64, 128]
+  bottleneck_channels: 256
+  tcn_dilations: [1, 2, 4, 8, 16, 32]
+  kernel_size: 7
+  tcn_kernel_size: 5
+  group_norm_groups: 8
+  dropout: 0.05
+  upsample_mode: "linear"
+  residual_output: true
+  conservative_residual: true
+  residual_scale_mode: "learnable_sigmoid"
+  residual_scale_init: 0.3
+  log_residual_scale: true
+  film_ready_locations:
+    - "tcn_bottleneck"
+    - "dec3"
+    - "dec2"
+
+condition:
+  enabled: false
+  reserved_for_late_film: true
+  reserved_locations:
+    - "tcn_bottleneck"
+    - "dec3"
+    - "dec2"
+
+baseline:
+  compare_old_unet: true
+  old_unet_checkpoint: null
+  original_v2_checkpoint: null
+  old_unet_base_channels: 32
+  old_unet_bottleneck_channels: 256
+
+data_loader:
+  batch_size: 4
+  num_workers: 2
+  pin_memory: true
+
+loss:
+  waveform_l1_weight: 1.0
+  mrstft_weight: 1.5
+  mel_weight: 0.3
+  spectral_convergence_weight: 0.3
+  sisdr_weight: 0.05
+  sisdr_clamp_db: 30.0
+
+stft_loss:
+  fft_sizes: [256, 512, 1024]
+  hop_sizes: [64, 128, 256]
+  win_lengths: [256, 512, 1024]
+
+train:
+  max_epochs: 180
+  learning_rate: 0.0002
+  weight_decay: 0.00001
+  optimizer: "adamw"
+  grad_clip_norm: 5.0
+  seed: 2026
+  device: "cuda"
+  early_stopping_patience: 25
+  save_best_only: true
+  resume_from_checkpoint: null
+
+scheduler:
+  name: "ReduceLROnPlateau"
+  monitor: "val_total"
+  factor: 0.5
+  patience: 8
+  min_lr: 0.000001
+
+eval:
+  save_predictions: true
+  max_prediction_wavs: 80
+  eval_splits:
+    - train
+    - val
+    - test
+
+asr_eval:
+  enabled: false
+  use_filtered_script_after_training: true
+  metric_name_prefix: "mic_ref_asr"
+  do_not_use_for_model_selection: true
+
+visualization:
+  enabled: true
+  save_loss_curves: true
+  save_metric_bars: true
+  save_examples: true
+  save_spectrograms: true
+  save_residual_scale_curve: true
+
+report:
+  filename: "restorenet_v2_stable_loso_report_zh.md"
