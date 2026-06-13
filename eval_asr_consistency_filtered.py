@@ -26,6 +26,7 @@ from src.utils.report_writer import markdown_table, now_text, write_text
 
 
 METHODS = ["H1_mag", "Hilbert", "Old_H1_UNet_Baseline", "H1_RestoreNet_v2"]
+OPTIONAL_METHODS = ["H1_RestoreNet_v2_stable"]
 PUNCT = string.punctuation + "，。！？；：、“”‘’（）【】《》—…·～￥「」『』·"
 PUNCT_TABLE = str.maketrans("", "", PUNCT)
 BAD_SINGLE_TOKENS = {
@@ -384,6 +385,15 @@ def method_wav(experiment_dir: Path, old_dir: Path, sample_id: str, method: str)
     if method == "Old_H1_UNet_Baseline":
         return old_unet_wav(experiment_dir, old_dir, sample_id)
     return v2_prediction_wav(experiment_dir, sample_id, method)
+
+
+def detect_methods(experiment_dir: Path, old_dir: Path, sample_rows: list[dict[str, str]]) -> list[str]:
+    methods = list(METHODS)
+    probe_rows = sample_rows[: min(len(sample_rows), 20)]
+    for method in OPTIONAL_METHODS:
+        if any(method_wav(experiment_dir, old_dir, row["sample_id"], method).exists() for row in probe_rows):
+            methods.append(method)
+    return methods
 
 
 def transcribe_wav(
@@ -1069,14 +1079,15 @@ def make_visuals(experiment_dir: Path, reference_rows: list[dict[str, Any]], sum
     plt.close(fig)
 
     scopes = ["raw_all_samples", "valid_reference_only"]
-    methods = ["Old_H1_UNet_Baseline", "H1_RestoreNet_v2"]
+    methods = [method for method in METHODS if method in {"Old_H1_UNet_Baseline", "H1_RestoreNet_v2", "H1_RestoreNet_v2_stable"}]
     lookup = {(row["scope"], row["method"]): row for row in summary_rows}
     fig, axes = plt.subplots(1, 2, figsize=(10, 4.5), constrained_layout=True)
     for ax, metric in zip(axes, ["mean_wer_capped_3", "mean_cer_capped_3"]):
         x = np.arange(len(scopes))
-        width = 0.35
+        width = 0.8 / max(len(methods), 1)
         for idx, method in enumerate(methods):
-            ax.bar(x + (idx - 0.5) * width, [finite_float(lookup.get((scope, method), {}).get(metric)) for scope in scopes], width, label=method)
+            offset = idx - (len(methods) - 1) / 2.0
+            ax.bar(x + offset * width, [finite_float(lookup.get((scope, method), {}).get(metric)) for scope in scopes], width, label=method)
         ax.set_xticks(x)
         ax.set_xticklabels(scopes, rotation=15)
         ax.set_title(metric)
@@ -1084,10 +1095,10 @@ def make_visuals(experiment_dir: Path, reference_rows: list[dict[str, Any]], sum
     fig.savefig(out / "wer_cer_raw_vs_valid.png", dpi=150)
     plt.close(fig)
 
-    valid_old = finite_float(lookup.get(("valid_reference_only", "Old_H1_UNet_Baseline"), {}).get("mean_cer"))
-    valid_v2 = finite_float(lookup.get(("valid_reference_only", "H1_RestoreNet_v2"), {}).get("mean_cer"))
+    valid_values = [finite_float(lookup.get(("valid_reference_only", method), {}).get("mean_cer")) for method in methods]
     fig, ax = plt.subplots(figsize=(6, 4.5), constrained_layout=True)
-    ax.bar(["Old U-Net", "V2"], [valid_old, valid_v2])
+    ax.bar(methods, valid_values)
+    ax.tick_params(axis="x", rotation=20)
     ax.set_title("Valid-reference-only CER")
     fig.savefig(out / "v2_vs_old_valid_cer.png", dpi=150)
     plt.close(fig)
@@ -1217,11 +1228,13 @@ def make_global_summary_visual(summary_dir: Path, rows: list[dict[str, Any]]) ->
 
 
 def run(args: argparse.Namespace) -> None:
+    global METHODS
     experiment_dir = Path(args.experiment_dir)
     old_dir = Path(args.old_unet_experiment_dir)
     sample_rows = sample_rows_from_test_metrics(experiment_dir)
     if not sample_rows:
         raise RuntimeError(f"No sample rows found in {experiment_dir / 'metrics' / 'test_metrics.csv'}")
+    METHODS = detect_methods(experiment_dir, old_dir, sample_rows)
     asr, asr_model, decode_params = load_asr(args)
     reference_rows = build_reference_rows(experiment_dir, old_dir, sample_rows, args, asr, asr_model)
     sample_level = build_sample_level_rows(experiment_dir, old_dir, sample_rows, reference_rows, args, asr)
