@@ -1,0 +1,125 @@
+experiment:
+  name: "H1_RestoreNet_v2_ChirpAdapter_loso"
+  output_dir: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Experiments/H1_RestoreNet_v2_ChirpAdapter_loso"
+  overwrite_output: true
+
+dataset:
+  dataset_root: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Datasets/H1_Baseline_v1"
+  manifest_path: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Datasets/H1_Baseline_v1/manifests/dataset_manifest.csv"
+  split_file: null
+  sample_rate: 16000
+  input_channels: 3
+  target_channels: 1
+  window_samples: 64000
+  auto_exclude_special_cases: true
+
+chirp:
+  feature_manifest: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Chirp/Manifests/manifest_chirp_features.csv"
+  feature_root: "D:/Data/RealWorld/6-05 新声音数据集/WAVS/Chirp/Features/per_scene"
+  feature_type: "fingerprint"
+  feature_shape: [2, 256]
+  use_approx_channel: false
+  calibration_assisted_loso: true
+
+data_loader:
+  batch_size: 4
+  num_workers: 2
+  pin_memory: true
+
+model:
+  name: "H1RestoreNetV2ChirpAdapter"
+  input_channels: 3
+  output_channels: 1
+  base_channels: 32
+  encoder_channels: [32, 64, 128]
+  bottleneck_channels: 256
+  tcn_dilations: [1, 2, 4, 8, 16, 32]
+  kernel_size: 7
+  tcn_kernel_size: 5
+  group_norm_groups: 8
+  dropout: 0.05
+  residual_scale: 1.0
+  learnable_residual_scale: false
+  upsample_mode: "linear"
+  adapter:
+    chirp_input_channels: 2
+    chirp_embedding_dim: 128
+    adapter_hidden_dim: 128
+    locations:
+      - "tcn_bottleneck"
+      - "dec3"
+      - "dec2"
+    zero_init: true
+    gamma_scale: 0.1
+    beta_scale: 0.1
+
+backbone:
+  use_original_v2_checkpoint: true
+  original_v2_checkpoint: null
+  use_stable_checkpoint_as_backbone: false
+
+baseline:
+  compare_old_unet: true
+  compare_original_v2: true
+  compare_stable_v2: true
+  old_unet_checkpoint: null
+  stable_v2_experiment_dir: null
+  old_unet_base_channels: 32
+  old_unet_bottleneck_channels: 256
+
+loss:
+  waveform_l1_weight: 1.0
+  mrstft_weight: 1.0
+  mel_weight: 0.5
+  spectral_convergence_weight: 0.1
+  sisdr_weight: 0.05
+  sisdr_clamp_db: 20
+  stft_loss:
+    fft_sizes: [512, 1024, 2048]
+    hop_sizes: [128, 256, 512]
+    win_lengths: [512, 1024, 2048]
+
+train:
+  max_epochs: 100
+  stage1_epochs: 40
+  stage2_epochs: 60
+  adapter_lr: 0.0005
+  backbone_lr: 0.00002
+  weight_decay: 0.00001
+  optimizer: "adamw"
+  grad_clip_norm: 5.0
+  seed: 2026
+  device: "cuda"
+  early_stopping_patience: 25
+  save_best_only: true
+
+scheduler:
+  name: "ReduceLROnPlateau"
+  monitor: "val_total"
+  factor: 0.5
+  patience: 8
+  min_lr: 0.000001
+
+eval:
+  save_predictions: true
+  eval_splits:
+    - train
+    - val
+    - test
+
+asr_eval:
+  enabled: false
+  language: "en"
+  text_mode: "english"
+  reference_from_target_mic: true
+  valid_reference_filter: true
+
+visualization:
+  enabled: true
+  save_loss_curves: true
+  save_metric_bars: true
+  save_examples: true
+  max_examples_per_category: 5
+
+report:
+  filename: "chirp_adapter_loso_report_zh.md"

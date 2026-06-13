@@ -62,6 +62,7 @@ class RestorationV2Loss(nn.Module):
         self.mel_weight = float(loss_cfg.get("mel_weight", 0.5))
         self.spectral_convergence_weight = float(loss_cfg.get("spectral_convergence_weight", 0.1))
         self.sisdr_weight = float(loss_cfg.get("sisdr_weight", 0.0))
+        self.sisdr_clamp_db = loss_cfg.get("sisdr_clamp_db", None)
         self.mrstft = MultiResolutionSTFTComponents(cfg)
         self.mel = MelLoss(sample_rate=int(cfg["dataset"].get("sample_rate", 16000)), n_mels=80)
 
@@ -70,6 +71,8 @@ class RestorationV2Loss(nn.Module):
         mrstft, spectral_convergence = self.mrstft(restored, target)
         mel = self.mel(restored, target)
         sisdr = si_sdr_loss(restored, target)
+        if self.sisdr_clamp_db is not None:
+            sisdr = torch.clamp(sisdr, min=-float(self.sisdr_clamp_db), max=float(self.sisdr_clamp_db))
         total = (
             self.waveform_weight * l1
             + self.mrstft_weight * mrstft
